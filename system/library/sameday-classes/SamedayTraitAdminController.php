@@ -1678,19 +1678,24 @@ trait SamedayTraitAdminController {
             'entry_third_party_person_iban_title'
         )));
 
+        $locker = null;
         if($this->samedayVersionValidator->isOc4()){
             $locker = json_decode($this->{$this->samedayVersionValidator->buildMagicMethod()}->getLockerByOrderId($orderInfo['order_id']));
-            $parts = explode('.', $orderInfo['shipping_method']['code'], 5);
+            $shippingMethod = $orderInfo['shipping_method'] ?? null;
+            if (is_string($shippingMethod)) {
+                $shippingMethod = json_decode($shippingMethod, true);
+            }
+            $parts = explode('.', (string)(is_array($shippingMethod) ? ($shippingMethod['code'] ?? '') : ''), 5);
             $data['default_service_id'] = $parts[2] ?? null;
 
             $showLockerDetails = $this->toggleHtmlElement(false);
             $lockerDetails = '';
             $lockerPluginData = null;
-            if (isset($locker)) {
-                $lockerDetails = $locker->lockerAddress;
+            if (isset($locker) && !empty($locker->lockerId)) {
+                $lockerDetails = $locker->lockerAddress ?? '';
                 $lockerPluginData = [
                     'lockerId' => $locker->lockerId,
-                    'lockerAddress' => $locker->lockerAddress,
+                    'lockerAddress' => $locker->lockerAddress ?? '',
                     'country' => $orderInfo['shipping_iso_code_2'],
                     'city' => $orderInfo['shipping_city'] ?? null,
                     'apiUsername' => $this->getConfig('sameday_username'),
@@ -1707,6 +1712,10 @@ trait SamedayTraitAdminController {
             $lockerPluginData = null;
             $locker = null;
             if (isset($parts[3], $parts[4])) {
+                $locker = (object)[
+                    'lockerId' => (int)$parts[3],
+                    'lockerAddress' => $parts[4],
+                ];
                 $lockerDetails = $parts[4];
                 $locker = (object)[
                     'lockerId' => (int)$parts[3],
@@ -1735,30 +1744,38 @@ trait SamedayTraitAdminController {
                             'apiUsername' => $this->getConfig('sameday_username'),
                         ];
                         $showLockerDetails = $this->toggleHtmlElement(true);
+                    } else {
+                        $locker = null;
                     }
                 }
             }
         }
 
         $showPDO = $this->toggleHtmlElement(false);
+        $currentService = [];
 
         if (null !== $locationId = $locker->lockerId ?? null) {
-            $currentService = $shippingSamedayModel->getServiceSameday(
-                (int)($data['default_service_id'] ?? null),
-                $this->isTesting()
-            );
-            $currentService = $this->resolveServiceForAwb(
-                $shippingSamedayModel,
-                is_array($currentService) ? $currentService : [],
-                (int)$locationId
-            );
-            if (!empty($currentService['sameday_id'])) {
-                $data['default_service_id'] = $currentService['sameday_id'];
+            if (($this->samedayHelper::OOH_SERVICE_CODE === ($parts[1] ?? null))
+                && $this->samedayHelper::SAMEDAY_PUDO_SERVICE === $this->samedayHelper->checkOohLocationType($locationId)
+            ) {
+                $currentService = $shippingSamedayModel->getSamedayServiceByCode(
+                    $this->samedayHelper::SAMEDAY_PUDO_SERVICE
+                );
+                if (!empty($currentService['sameday_id'])) {
+                    $data['default_service_id'] = $currentService['sameday_id'];
+                }
             }
         }
 
-        if (isset($currentService['service_optional_taxes'])
-            && $this->isServiceEligibleToPDO($currentService['service_optional_taxes'])
+        // Always resolve the selected/default service so PDO can show on initial form open.
+        if ($currentService === [] && !empty($data['default_service_id'])) {
+            $currentService = $shippingSamedayModel->getServiceSameday(
+                (int)$data['default_service_id']
+            );
+        }
+
+        if (!empty($currentService['service_optional_taxes'])
+            && $this->isServiceEligibleToPDO((string)$currentService['service_optional_taxes'])
         ) {
             $showPDO = $this->toggleHtmlElement(true);
         }
@@ -2933,20 +2950,39 @@ trait SamedayTraitAdminController {
             return new Action('error/not_found');
         }
 
-        header('Content-type: application/pdf');
-        header("Cache-Control: no-cache");
-        header("Pragma: no-cache");
+        $awbFormat = $this->getConfig('sameday_awb_format');
+        if ($awbFormat !== AwbPdfType::A4 && $awbFormat !== AwbPdfType::A6) {
+            $awbFormat = AwbPdfType::A4;
+        }
 
         $sameday = new SamedayAlias($this->samedayHelper->initClient());
-
-        $awbFormat = $this->getConfig('sameday_awb_format');
-
         $content = $sameday->getAwbPdf(
             new SamedayGetAwbPdfRequest($awb['awb_number'], new AwbPdfType($awbFormat))
         );
+        $pdf = (string)$content->getPdf();
 
-        echo $content->getPdf();
+        // Drop any prior buffered output (warnings/HTML) that would corrupt the PDF.
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
 
+        if ($pdf === '' || strpos($pdf, '%PDF') !== 0) {
+            header('Content-Type: text/plain; charset=UTF-8', true);
+            header('Cache-Control: no-cache', true);
+            header('Pragma: no-cache', true);
+            echo 'Failed to download AWB PDF.';
+            exit;
+        }
+
+        $filename = preg_replace('/[^A-Za-z0-9._-]/', '_', (string)$awb['awb_number']) . '.pdf';
+        header('Content-Type: application/pdf', true);
+        header('Content-Disposition: inline; filename="' . $filename . '"', true);
+        header('Content-Transfer-Encoding: binary', true);
+        header('Content-Length: ' . strlen($pdf), true);
+        header('Cache-Control: no-cache', true);
+        header('Pragma: no-cache', true);
+
+        echo $pdf;
         exit;
     }
 
@@ -3799,8 +3835,12 @@ trait SamedayTraitAdminController {
     private function isServiceEligibleToPDO(string $serviceOptionalTaxes): bool
     {
         $serviceOptionalTaxes = json_decode($serviceOptionalTaxes, true);
+        if (!is_array($serviceOptionalTaxes)) {
+            return false;
+        }
+
         foreach ($serviceOptionalTaxes as $tax) {
-            if ($tax['code'] === $this->samedayHelper::SERVICE_OPTIONAL_TAX_PDO_CODE) {
+            if (($tax['code'] ?? null) === $this->samedayHelper::SERVICE_OPTIONAL_TAX_PDO_CODE) {
                 return true;
             }
         }
